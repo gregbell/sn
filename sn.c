@@ -405,31 +405,23 @@ static int cmd_open(int argc, char **argv) {
 static int cmd_grep(int argc, char **argv) {
     if (argc < 1) { usage(); return 1; }
     const char *pattern = argv[0];
-    int has_rg = 0; detect_tool("rg", &has_rg);
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
     char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) die("getcwd");
     if (chdir(dir) != 0) die("chdir notes");
-    char cmd[8192];
-    int rc;
-    if (has_rg) {
-        // support passing extra args after --
-        char extra[4096] = {0};
-        int dashdash = -1;
-        for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--")) { dashdash = i; break; }
-        if (dashdash >= 0 && dashdash + 1 < argc) {
-            size_t pos = 0;
-            for (int i = dashdash + 1; i < argc; i++) {
-                size_t left = sizeof(extra) - pos;
-                int n = snprintf(extra + pos, left, "%s%s", (pos?" ":""), argv[i]);
-                if (n < 0 || (size_t)n >= left) break; pos += (size_t)n;
-            }
+    char extra[4096] = {0};
+    int dashdash = -1;
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--")) { dashdash = i; break; }
+    if (dashdash >= 0 && dashdash + 1 < argc) {
+        size_t pos = 0;
+        for (int i = dashdash + 1; i < argc; i++) {
+            size_t left = sizeof(extra) - pos;
+            int n = snprintf(extra + pos, left, "%s%s", (pos?" ":""), argv[i]);
+            if (n < 0 || (size_t)n >= left) break; pos += (size_t)n;
         }
-        snprintf(cmd, sizeof(cmd), "rg --with-filename --line-number %s -- '%s'", extra, pattern);
-        rc = spawn_shell(cmd);
-    } else {
-        snprintf(cmd, sizeof(cmd), "grep -RIn -- '%s' .", pattern);
-        rc = spawn_shell(cmd);
     }
+    char cmd[8192];
+    snprintf(cmd, sizeof(cmd), search_cmd_fmt, extra, pattern);
+    int rc = spawn_shell(cmd);
     if (chdir(cwd) != 0) die("chdir back");
     return rc;
 }
@@ -437,7 +429,6 @@ static int cmd_grep(int argc, char **argv) {
 static int cmd_backlinks(int argc, char **argv) {
     if (argc < 1) { usage(); return 1; }
     const char *id = argv[0];
-    int has_rg = 0; detect_tool("rg", &has_rg);
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
     char target[PATH_MAX] = {0};
     (void)find_note_by_id(dir, id, target, sizeof(target)); // ok if not found
@@ -445,11 +436,7 @@ static int cmd_backlinks(int argc, char **argv) {
     char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) die("getcwd");
     if (chdir(dir) != 0) die("chdir notes");
     char cmd[8192];
-    if (has_rg)
-        snprintf(cmd, sizeof(cmd), "rg --with-filename --line-number -- '%s'", id);
-    else
-        snprintf(cmd, sizeof(cmd), "grep -RIn -- '%s' .", id);
-
+    snprintf(cmd, sizeof(cmd), backlinks_cmd_fmt, "", id);
     FILE *fp = popen(cmd, "r");
     if (!fp) die("popen backlinks");
     char line[8192];
