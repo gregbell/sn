@@ -654,20 +654,41 @@ static int choose_tags_with_fzf(const char *dir, char out[][256], int maxn) {
     for (int i = 0; i < nall; i++) fprintf(tf, "%s\n", all[i]);
     fclose(tf);
 
-    char cmd[PATH_MAX + 256];
+    // Use --print-query so user can type new tags (CSV) while also selecting existing
+    char cmd[PATH_MAX + 512];
     snprintf(cmd, sizeof(cmd),
-             "sh -c \"FZF_DEFAULT_OPTS= fzf -m --header 'Select tags (TAB to mark, ENTER to accept, ESC for none)' --prompt 'Tags> ' --preview '' < %s\"",
+             "sh -c \"FZF_DEFAULT_OPTS= fzf -m --print-query --header 'Type CSV for new tags; TAB to mark; ENTER to accept; ESC for none' --prompt 'Tags> ' --preview '' < %s\"",
              tmpl);
     FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
+    if (!fp) { unlink(tmpl); return -1; }
+
     int nsel = 0; char line[512];
+    // First line is the query string
+    char query[512] = {0};
+    if (!fgets(query, sizeof(query), fp)) {
+        pclose(fp); unlink(tmpl); return -1; // cancelled
+    }
+    size_t ql = strlen(query); if (ql && query[ql-1]=='\n') query[ql-1]='\0';
+
+    // Following lines are the selected items
     while (nsel < maxn && fgets(line, sizeof(line), fp)) {
         size_t l = strlen(line); if (l && line[l-1]=='\n') line[l-1]='\0';
-        if (line[0]) snprintf(out[nsel++], 256, "%s", line);
+        if (line[0]) {
+            // dedupe against already added
+            if (!tag_contains(out, nsel, line)) snprintf(out[nsel++], 256, "%s", line);
+        }
     }
     pclose(fp);
     unlink(tmpl);
-    return nsel;
+
+    // Merge new tags from query CSV
+    if (query[0]) {
+        char fromq[64][256]; int nq = split_csv_to_tags(query, fromq, 64);
+        for (int i = 0; i < nq && nsel < maxn; i++) {
+            if (!tag_contains(out, nsel, fromq[i])) snprintf(out[nsel++], 256, "%s", fromq[i]);
+        }
+    }
+    return nsel; // can be 0 when user typed nothing and selected nothing
 }
 
 static int cmd_mv(int argc, char **argv) {
