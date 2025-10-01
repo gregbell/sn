@@ -1,0 +1,35 @@
+# Build artifacts
+sn
+*.o
+*.a
+*.so
+*.dylib
+*.out
+*.exe
+*.dll
+
+# Debug/coverage
+*.dSYM/
+*.gcno
+*.gcda
+*.gcov
+
+# Suckless-style local config (track config.def.h instead)
+config.h
+
+# OS/editor noise
+.DS_Store
+*~
+*.swp
+*.swo
+*.tmp
+.#*
+.nfs*
+Thumbs.db
+
+# Tools/IDE
+tags
+ctags
+.vscode/
+.idea/
+
