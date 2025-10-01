@@ -32,7 +32,7 @@ static void usage(void) {
     fprintf(stderr,
             "sn - minimal suckless-style note tool\n"
             "Usage:\n"
-            "  sn new [--title [value]] [--tags [csv]] [-t csv] [-d dir] [--no-header] [Title]\n"
+            "  sn new [--title [value]] [--tags [csv]] [-t csv] [-d dir] [--no-header] [--no-edit] [Title]\n"
             "  sn list [-t tag]\n"
             "  sn open <ID>|--pick\n"
             "  sn grep <pattern> [-- extra args]\n"
@@ -261,6 +261,7 @@ static void apply_prompt_defaults(const char *const *defs, int *ptitle, int *pta
 static int cmd_new(int argc, char **argv) {
     const char *dir_override = NULL;
     int no_header = 0;
+    int no_edit = 0;
     const char *title = NULL;
     int prompt_title = 0;
     const char *tags_csv_arg = NULL;
@@ -283,6 +284,7 @@ static int cmd_new(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "-d") && i + 1 < argc) { dir_override = argv[++i]; }
         else if (!strcmp(argv[i], "--no-header")) { no_header = 1; }
+        else if (!strcmp(argv[i], "--no-edit") || !strcmp(argv[i], "-n")) { no_edit = 1; }
         else { /* ignore unknown minimalistically */ }
     }
 
@@ -331,13 +333,23 @@ static int cmd_new(int argc, char **argv) {
         if (nchosen > 0) join_tags_csv(chosen, nchosen, tags_csv_hdr, sizeof(tags_csv_hdr));
         if (write_note_header(fp, id, title, tags_csv_hdr[0]?tags_csv_hdr:NULL) != 0) { fclose(fp); die("write header"); }
     }
+    // If stdin is not a TTY, append its content as the body
+    if (!isatty(STDIN_FILENO)) {
+        char buf[4096]; size_t r;
+        while ((r = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+            if (fwrite(buf, 1, r, fp) != r) { fclose(fp); die("write body"); }
+        }
+    }
     fclose(fp);
 
-    const char *ed = get_editor();
-    char cmd[PATH_MAX + 128];
-    snprintf(cmd, sizeof(cmd), "%s '%s'", ed, path);
-    int rc = spawn_shell(cmd);
-    if (rc != 0) fprintf(stderr, "editor exited with %d\n", rc);
+    int rc = 0;
+    if (!no_edit) {
+        const char *ed = get_editor();
+        char cmd[PATH_MAX + 128];
+        snprintf(cmd, sizeof(cmd), "%s '%s'", ed, path);
+        rc = spawn_shell(cmd);
+        if (rc != 0) fprintf(stderr, "editor exited with %d\n", rc);
+    }
     printf("%s\n", path);
     return 0;
 }
@@ -620,7 +632,11 @@ static int collect_all_tags(const char *dir, char out[][256], int maxn) {
 
 static int prompt_line(const char *prompt, char *out, size_t outsz) {
     fputs(prompt, stdout); fflush(stdout);
-    if (!fgets(out, outsz, stdin)) return -1;
+    FILE *in = fopen("/dev/tty", "r");
+    if (!in) in = stdin;
+    int ret = (fgets(out, outsz, in) != NULL) ? 0 : -1;
+    if (in != stdin) fclose(in);
+    if (ret != 0) return -1;
     size_t l = strlen(out); if (l && out[l-1]=='\n') out[l-1]='\0';
     return 0;
 }
