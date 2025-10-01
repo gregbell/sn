@@ -39,7 +39,8 @@ static void usage(void) {
             "  sn backlinks <ID>\n"
             "  sn prop <ID> <key> <value>\n"
             "  sn tag add <ID> tag1,tag2 | sn tag rm <ID> tag1,tag2\n"
-            "  sn mv <ID> [--title] [--tags]\n");
+            "  sn mv <ID> [--title] [--tags]\n"
+            "  sn pick [--path]\n");
 }
 
 static int ensure_dir(const char *path) {
@@ -388,10 +389,16 @@ static int cmd_open(int argc, char **argv) {
         size_t l = strlen(sel); if (l && sel[l-1]=='\n') sel[l-1]='\0';
         join_path(dir, sel, path, sizeof(path));
     } else {
-        const char *id = argv[0];
-        if (find_note_by_id(dir, id, path, sizeof(path)) != 0) {
-            fprintf(stderr, "note with id %s not found\n", id);
-            return 1;
+        char cand[PATH_MAX];
+        expand_tilde(argv[0], cand, sizeof(cand));
+        if (access(cand, F_OK) == 0) {
+            snprintf(path, sizeof(path), "%s", cand);
+        } else {
+            const char *id = argv[0];
+            if (find_note_by_id(dir, id, path, sizeof(path)) != 0) {
+                fprintf(stderr, "note not found: %s\n", id);
+                return 1;
+            }
         }
     }
     const char *ed = get_editor();
@@ -428,8 +435,17 @@ static int cmd_grep(int argc, char **argv) {
 
 static int cmd_backlinks(int argc, char **argv) {
     if (argc < 1) { usage(); return 1; }
-    const char *id = argv[0];
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
+    const char *id = NULL; char idbuf[64];
+    char pathcand[PATH_MAX]; expand_tilde(argv[0], pathcand, sizeof(pathcand));
+    if (access(pathcand, F_OK) == 0) {
+        const char *base = strrchr(pathcand, '/'); base = base ? base + 1 : pathcand;
+        const char *sep = strstr(base, "--"); if (!sep) { fprintf(stderr, "cannot derive id from filename\n"); return 1; }
+        snprintf(idbuf, sizeof(idbuf), "%.*s", (int)(sep - base), base);
+        id = idbuf;
+    } else {
+        id = argv[0];
+    }
     char target[PATH_MAX] = {0};
     (void)find_note_by_id(dir, id, target, sizeof(target)); // ok if not found
 
@@ -553,10 +569,9 @@ static int cmd_prop(int argc, char **argv) {
     const char *value = argv[2];
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
     char path[PATH_MAX];
-    if (find_note_by_id(dir, id, path, sizeof(path)) != 0) {
-        fprintf(stderr, "note with id %s not found\n", id);
-        return 1;
-    }
+    char cand[PATH_MAX]; expand_tilde(id, cand, sizeof(cand));
+    if (access(cand, F_OK) == 0) snprintf(path, sizeof(path), "%s", cand);
+    else if (find_note_by_id(dir, id, path, sizeof(path)) != 0) { fprintf(stderr, "note not found: %s\n", id); return 1; }
     if (set_property_in_file(path, key, value) != 0) {
         fprintf(stderr, "failed to set property\n");
         return 1;
@@ -659,7 +674,10 @@ static int cmd_mv(int argc, char **argv) {
     }
 
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
-    char path[PATH_MAX]; if (find_note_by_id(dir, id, path, sizeof(path)) != 0) { fprintf(stderr, "note with id %s not found\n", id); return 1; }
+    char path[PATH_MAX];
+    char cand2[PATH_MAX]; expand_tilde(id, cand2, sizeof(cand2));
+    if (access(cand2, F_OK) == 0) snprintf(path, sizeof(path), "%s", cand2);
+    else if (find_note_by_id(dir, id, path, sizeof(path)) != 0) { fprintf(stderr, "note not found: %s\n", id); return 1; }
 
     // Parse current filename parts
     const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
@@ -743,6 +761,31 @@ static int cmd_mv(int argc, char **argv) {
     printf("%s\n", newpath);
     return 0;
 }
+
+static int cmd_pick(int argc, char **argv) {
+    int want_path = 0;
+    for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--path")) want_path = 1;
+    char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
+    char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) die("getcwd");
+    if (chdir(dir) != 0) die("chdir notes dir");
+    FILE *fp = popen("sh -c \"ls -1 | FZF_DEFAULT_OPTS= fzf --header 'Pick a note (ENTER to accept, ESC to cancel)' --prompt 'Pick> ' --preview ''\"", "r");
+    if (!fp) { chdir(cwd); return 1; }
+    char sel[PATH_MAX];
+    if (!fgets(sel, sizeof(sel), fp)) { pclose(fp); chdir(cwd); return 1; }
+    pclose(fp);
+    if (chdir(cwd) != 0) die("chdir back");
+    size_t l = strlen(sel); if (l && sel[l-1]=='\n') sel[l-1]='\0';
+    if (want_path) {
+        char full[PATH_MAX]; join_path(dir, sel, full, sizeof(full));
+        printf("%s\n", full);
+    } else {
+        const char *sep = strstr(sel, "--"); if (!sep) { fprintf(stderr, "cannot derive id from selection\n"); return 1; }
+        printf("%.*s\n", (int)(sep - sel), sel);
+    }
+    return 0;
+}
+
+static int cmd_pick(int argc, char **argv);
 
 static int split_underscore_tags(const char *s, char out[][256], int maxn) {
     int nout = 0;
@@ -866,18 +909,29 @@ static int update_yaml_tags_in_file(const char *path, char tags[][256], int n) {
 static int cmd_tag(int argc, char **argv) {
     if (argc < 3) { usage(); return 1; }
     const char *action = argv[0];
-    const char *id = argv[1];
+    const char *id_or_path = argv[1];
     const char *csv = argv[2];
     char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
-    char path[PATH_MAX]; if (find_note_by_id(dir, id, path, sizeof(path)) != 0) { fprintf(stderr, "note with id %s not found\n", id); return 1; }
+    char path[PATH_MAX];
+    char cand[PATH_MAX]; expand_tilde(id_or_path, cand, sizeof(cand));
+    char idstr[64];
+    if (access(cand, F_OK) == 0) {
+        snprintf(path, sizeof(path), "%s", cand);
+        const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+        const char *sep = strstr(base, "--"); if (!sep) { fprintf(stderr, "cannot derive id from filename\n"); return 1; }
+        snprintf(idstr, sizeof(idstr), "%.*s", (int)(sep - base), base);
+    } else {
+        if (find_note_by_id(dir, id_or_path, path, sizeof(path)) != 0) { fprintf(stderr, "note not found: %s\n", id_or_path); return 1; }
+        snprintf(idstr, sizeof(idstr), "%s", id_or_path);
+    }
 
     // Parse basename components
     const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
     const char *dot = strrchr(base, '.'); if (!dot) { fprintf(stderr, "invalid filename\n"); return 1; }
     size_t corelen = (size_t)(dot - base);
     char core[PATH_MAX]; snprintf(core, sizeof(core), "%.*s", (int)corelen, base);
-    size_t idlen = strlen(id);
-    if (corelen < idlen + 2 || strncmp(core, id, idlen) != 0 || core[idlen] != '-' || core[idlen+1] != '-') {
+    size_t idlen = strlen(idstr);
+    if (corelen < idlen + 2 || strncmp(core, idstr, idlen) != 0 || core[idlen] != '-' || core[idlen+1] != '-') {
         fprintf(stderr, "unexpected filename format\n");
         return 1;
     }
@@ -920,9 +974,9 @@ static int cmd_tag(int argc, char **argv) {
     if (ncur > 0) join_tags_underscore(cur, ncur, tagpart, sizeof(tagpart));
     char newname[PATH_MAX];
     if (ncur > 0)
-        snprintf(newname, sizeof(newname), "%s--%s__%s.%s", id, slug, tagpart, ext);
+        snprintf(newname, sizeof(newname), "%s--%s__%s.%s", idstr, slug, tagpart, ext);
     else
-        snprintf(newname, sizeof(newname), "%s--%s.%s", id, slug, ext);
+        snprintf(newname, sizeof(newname), "%s--%s.%s", idstr, slug, ext);
 
     char newpath[PATH_MAX];
     join_path(dir, newname, newpath, sizeof(newpath));
@@ -948,6 +1002,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "prop")) return cmd_prop(argc - 2, argv + 2);
     if (!strcmp(cmd, "tag")) return cmd_tag(argc - 2, argv + 2);
     if (!strcmp(cmd, "mv")) return cmd_mv(argc - 2, argv + 2);
+    if (!strcmp(cmd, "pick")) return cmd_pick(argc - 2, argv + 2);
     usage();
     return 1;
 }
