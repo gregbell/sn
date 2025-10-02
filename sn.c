@@ -40,6 +40,8 @@ static void usage(void) {
             "  sn prop <ID> <key> <value>\n"
             "  sn tag add <ID> tag1,tag2 | sn tag rm <ID> tag1,tag2\n"
             "  sn mv <ID> [--title] [--tags]\n"
+            "  sn link [--pick] [--md] [--text TXT] [--path] [<ID|path>]\n"
+            "  sn title <ID|path>\n"
             "  sn pick [--path]\n");
 }
 
@@ -176,6 +178,67 @@ static void yaml_quote(const char *in, char *out, size_t outsz) {
     }
     if (j < outsz) out[j++] = '"';
     if (j <= outsz) out[j] = '\0';
+}
+
+static void yaml_unquote_trim(char *s) {
+    // Trim leading/trailing spaces and surrounding double quotes if present
+    // Operates in place
+    if (!s) return;
+    // trim leading spaces
+    while (*s == ' ' || *s == '\t') memmove(s, s+1, strlen(s));
+    // trim trailing spaces/newline
+    size_t n = strlen(s);
+    while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n')) { s[--n] = '\0'; }
+    if (n >= 2 && s[0] == '"' && s[n-1] == '"') {
+        // remove quotes
+        memmove(s, s+1, n-2);
+        s[n-2] = '\0';
+    }
+}
+
+static int read_yaml_title(const char *path, char *out, size_t outsz) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    char line[1024];
+    if (!fgets(line, sizeof(line), fp)) { fclose(fp); return -1; }
+    if (strncmp(line, "---", 3) != 0) { fclose(fp); return 1; }
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "---", 3) == 0) break;
+        // find title:
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "title:", 6) == 0) {
+            p += 6;
+            while (*p == ' ' || *p == '\t') p++;
+            char buf[1024];
+            snprintf(buf, sizeof(buf), "%s", p);
+            yaml_unquote_trim(buf);
+            snprintf(out, outsz, "%s", buf);
+            fclose(fp);
+            return 0;
+        }
+    }
+    fclose(fp);
+    return 1; // no title in YAML
+}
+
+static void derive_title_from_filename(const char *base, char *out, size_t outsz) {
+    // base like ID--slug__tags.ext or ID--slug.ext
+    const char *sep = strstr(base, "--");
+    if (!sep) { out[0] = '\0'; return; }
+    const char *after = sep + 2;
+    const char *tagsep = strstr(after, "__");
+    const char *dot = strrchr(after, '.');
+    const char *end = after + strlen(after);
+    if (tagsep && (!dot || tagsep < dot)) end = tagsep; else if (dot) end = dot;
+    size_t len = (size_t)(end - after);
+    if (len >= outsz) len = outsz - 1;
+    size_t j = 0;
+    for (size_t i = 0; i < len && j + 1 < outsz; i++) {
+        char c = after[i];
+        out[j++] = (c == '-') ? ' ' : c;
+    }
+    out[j] = '\0';
 }
 
 static int write_note_header(FILE *fp, const char *id, const char *title, const char *tags_csv) {
@@ -483,6 +546,31 @@ static int cmd_backlinks(int argc, char **argv) {
     pclose(fp);
     if (chdir(cwd) != 0) die("chdir back");
     return 0;
+}
+
+static int cmd_title(int argc, char **argv) {
+    if (argc < 1) { usage(); return 1; }
+    char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
+    char path[PATH_MAX];
+    char cand[PATH_MAX]; expand_tilde(argv[0], cand, sizeof(cand));
+    if (access(cand, F_OK) == 0) {
+        snprintf(path, sizeof(path), "%s", cand);
+    } else {
+        if (find_note_by_id(dir, argv[0], path, sizeof(path)) != 0) {
+            fprintf(stderr, "note not found: %s\n", argv[0]);
+            return 1;
+        }
+    }
+    char title[1024] = {0};
+    int r = read_yaml_title(path, title, sizeof(title));
+    if (r == 0 && title[0]) {
+        printf("%s\n", title);
+        return 0;
+    }
+    const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+    derive_title_from_filename(base, title, sizeof(title));
+    if (title[0]) { printf("%s\n", title); return 0; }
+    return 1;
 }
 
 static int set_property_in_file(const char *path, const char *key, const char *value) {
@@ -822,6 +910,77 @@ static int cmd_pick(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_link(int argc, char **argv) {
+    int use_pick = 0, use_md = 0, want_path = 0;
+    const char *custom_text = NULL;
+    const char *arg = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--pick")) use_pick = 1;
+        else if (!strcmp(argv[i], "--md")) use_md = 1;
+        else if (!strcmp(argv[i], "--path")) want_path = 1;
+        else if (!strcmp(argv[i], "--text") && i + 1 < argc) custom_text = argv[++i];
+        else arg = argv[i];
+    }
+
+    char dir[PATH_MAX]; get_notes_dir(dir, sizeof(dir), NULL);
+    char path[PATH_MAX] = {0};
+    char id[64] = {0};
+
+    if (use_pick) {
+        char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) die("getcwd");
+        if (chdir(dir) != 0) die("chdir notes dir");
+        FILE *fp = popen("sh -c \"ls -1 | FZF_DEFAULT_OPTS= fzf --header 'Pick a note (ENTER to accept, ESC to cancel)' --prompt 'Pick> ' --preview ''\"", "r");
+        if (!fp) { chdir(cwd); return 1; }
+        char sel[PATH_MAX];
+        if (!fgets(sel, sizeof(sel), fp)) { pclose(fp); chdir(cwd); return 1; }
+        pclose(fp);
+        if (chdir(cwd) != 0) die("chdir back");
+        size_t l = strlen(sel); if (l && sel[l-1]=='\n') sel[l-1]='\0';
+        join_path(dir, sel, path, sizeof(path));
+        const char *sep = strstr(sel, "--"); if (!sep) { fprintf(stderr, "cannot derive id from selection\n"); return 1; }
+        snprintf(id, sizeof(id), "%.*s", (int)(sep - sel), sel);
+    } else if (arg) {
+        char cand[PATH_MAX]; expand_tilde(arg, cand, sizeof(cand));
+        if (access(cand, F_OK) == 0) {
+            snprintf(path, sizeof(path), "%s", cand);
+            const char *base = strrchr(cand, '/'); base = base ? base + 1 : cand;
+            const char *sep = strstr(base, "--"); if (!sep) { fprintf(stderr, "cannot derive id from filename\n"); return 1; }
+            snprintf(id, sizeof(id), "%.*s", (int)(sep - base), base);
+        } else {
+            if (find_note_by_id(dir, arg, path, sizeof(path)) != 0) { fprintf(stderr, "note not found: %s\n", arg); return 1; }
+            snprintf(id, sizeof(id), "%s", arg);
+        }
+    } else {
+        fprintf(stderr, "link: provide --pick or an ID/path\n");
+        return 1;
+    }
+
+    if (!use_md) {
+        printf("[[%s]]\n", id);
+        return 0;
+    }
+
+    char textbuf[1024] = {0};
+    const char *text = custom_text;
+    if (!text || !*text) {
+        int r = read_yaml_title(path, textbuf, sizeof(textbuf));
+        if (r != 0 || !textbuf[0]) {
+            const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+            derive_title_from_filename(base, textbuf, sizeof(textbuf));
+            if (!textbuf[0]) snprintf(textbuf, sizeof(textbuf), "%s", id);
+        }
+        text = textbuf;
+    }
+
+    char target[PATH_MAX];
+    if (want_path) snprintf(target, sizeof(target), "%s", path);
+    else {
+        const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+        snprintf(target, sizeof(target), "%s", base);
+    }
+    printf("[%s](%s)\n", text, target);
+    return 0;
+}
 static int cmd_pick(int argc, char **argv);
 
 static int split_underscore_tags(const char *s, char out[][256], int maxn) {
@@ -1040,6 +1199,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "tag")) return cmd_tag(argc - 2, argv + 2);
     if (!strcmp(cmd, "mv")) return cmd_mv(argc - 2, argv + 2);
     if (!strcmp(cmd, "pick")) return cmd_pick(argc - 2, argv + 2);
+    if (!strcmp(cmd, "link")) return cmd_link(argc - 2, argv + 2);
+    if (!strcmp(cmd, "title")) return cmd_title(argc - 2, argv + 2);
     usage();
     return 1;
 }
